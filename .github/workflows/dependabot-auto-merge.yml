@@ -26,15 +26,18 @@ permissions:
 jobs:
   merge:
     name: Merge
-    # The branch name carries the decision. Patch and minor updates travel together in
-    # the group named "safe" in dependabot.yml, and Dependabot puts that group name into
-    # the branch. A major update belongs to no group, so its branch never matches this
-    # and the pull request stays open.
+    # Every Dependabot branch reaches the step below, and that step decides. The
+    # filter here used to be `contains(head_branch, '/safe-')`, which let the grouped
+    # patch and minor updates through and held back everything else. That held back
+    # the one class that should move fastest: a security update never arrives in a
+    # group, because a `groups` entry without `applies-to` covers version updates
+    # only. So the pull request closing a high-severity advisory waited for a person
+    # while harmless grouped bumps merged themselves. Measured on 2026-12-12: five
+    # days for a high-severity cross-spawn advisory in fehntjer-woelfe.
     if: >-
       github.event.workflow_run.event == 'pull_request' &&
       github.event.workflow_run.conclusion == 'success' &&
-      startsWith(github.event.workflow_run.head_branch, 'dependabot/') &&
-      contains(github.event.workflow_run.head_branch, '/safe-')
+      startsWith(github.event.workflow_run.head_branch, 'dependabot/')
     runs-on: ubuntu-latest
     steps:
       - name: Merge once every check on the commit has passed
@@ -65,6 +68,64 @@ jobs:
             echo "No open pull request for $BRANCH."
             exit 0
           fi
+
+          # A grouped pull request names its group in the branch and carries no
+          # versions in its title, so the branch settles it. Anything else is a single
+          # bump, and there the title settles it: Dependabot writes
+          # "bump <name> from <a> to <b>". It is merged only while the major number
+          # holds, so a major still waits for a person -- that was the point of the
+          # old filter and it stays the point here.
+          case "$BRANCH" in
+            */safe-*)
+              echo "#$number is a group update."
+              ;;
+            *)
+              title=$(gh pr view "$number" --repo "$GITHUB_REPOSITORY" --json title --jq .title)
+              from=$(printf '%s' "$title" | sed -nE 's/^.*[Bb]ump .+ from ([^ ]+) to ([^ ]+)$/\1/p')
+              to=$(printf '%s' "$title" | sed -nE 's/^.*[Bb]ump .+ from ([^ ]+) to ([^ ]+)$/\2/p')
+              if [ -z "$from" ] || [ -z "$to" ]; then
+                echo "No pair of versions in '$title'. Leaving #$number to a person."
+                exit 0
+              fi
+              from=${from#v}
+              to=${to#v}
+
+              # A pre-release is never taken unattended.
+              case "$to" in
+                *-*)
+                  echo "#$number moves to the pre-release $to. Leaving it to a person."
+                  exit 0
+                  ;;
+              esac
+
+              major_from=${from%%.*}
+              major_to=${to%%.*}
+              case "$major_from$major_to" in
+                *[!0-9]*)
+                  echo "Versions in '$title' are not numeric. Leaving #$number to a person."
+                  exit 0
+                  ;;
+              esac
+              if [ "$major_from" != "$major_to" ]; then
+                echo "#$number raises the major ($from -> $to). Leaving it to a person."
+                exit 0
+              fi
+
+              # Below 1.0 the second number is the breaking one: semver lets
+              # 0.3.1 -> 0.4.0 break the API even though the first number holds.
+              if [ "$major_from" = "0" ]; then
+                minor_from=${from#*.}
+                minor_from=${minor_from%%.*}
+                minor_to=${to#*.}
+                minor_to=${minor_to%%.*}
+                if [ "$minor_from" != "$minor_to" ]; then
+                  echo "#$number changes the minor below 1.0 ($from -> $to). Leaving it to a person."
+                  exit 0
+                fi
+              fi
+              echo "#$number stays inside major $major_from ($from -> $to)."
+              ;;
+          esac
 
           if gh pr merge "$number" --repo "$GITHUB_REPOSITORY" --squash --delete-branch; then
             echo "Merged #$number."
