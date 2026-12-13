@@ -1,0 +1,97 @@
+name: Dependabot approval
+
+# Approves workflow runs that GitHub parked behind its approval gate -- but
+# only on Dependabot branches, and only when the pull request leaves the
+# workflow files alone.
+#
+# Why it exists: on 2026-12-02 runs on a Dependabot branch landed in
+# `action_required`. The auto-merge automation cannot get past that, and it is
+# right not to: it requires a `success` conclusion, and a run that never
+# executed proves nothing. So the pull request sat there. The same happened in
+# a second repository, and in both cases a person had to notice and click
+# approve. In one of them a fix for CVE-2026-105544 waited nine days.
+#
+# That `workflow_run` fires for a conclusion other than `success` is measured,
+# not assumed. On 2026-12-07 a CI run on
+# `dependabot/npm_and_yarn/minimatch-11.0.10` failed at 08:53:58 and the merge
+# workflow ran fifty seconds later and skipped itself; the same happened again
+# at 05:32 that morning. `action_required` carries the same `completed`
+# status, so the same event fires. GitHub documents this neither way and the
+# community contradicts itself about it, which is why the measurement is
+# written down here instead of trusted.
+#
+# What this deliberately does NOT do: approve a pull request that touches
+# `.github/workflows/**`. Approving means running exactly the workflow code
+# that the pull request carries, and an Actions version bump changes a
+# workflow file. That is the one case the gate genuinely exists for, and it
+# stays with a person.
+#
+# To take this back: delete this file. Nothing else depends on it.
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  approve:
+    name: Approve the parked run
+    if: >-
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.conclusion == 'action_required' &&
+      startsWith(github.event.workflow_run.head_branch, 'dependabot/')
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+      pull-requests: read
+    steps:
+      - name: Approve unless the pull request changes a workflow
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          BRANCH: ${{ github.event.workflow_run.head_branch }}
+          LAUF: ${{ github.event.workflow_run.id }}
+        run: |
+          set -euo pipefail
+
+          nummer=$(gh pr list --head "$BRANCH" --state open --json number --jq '.[0].number // empty')
+          if [ -z "$nummer" ]; then
+            echo "No open pull request for '$BRANCH'. Nothing to approve."
+            exit 0
+          fi
+
+          # The file list goes to disk before it is searched, and that is not
+          # style. `set -o pipefail` with `grep -q` is a trap: grep leaves on
+          # the first hit, and while the producer is still writing it takes
+          # SIGPIPE and exits 141, which pipefail calls a failed pipeline --
+          # so the `if` would read a HIT as a miss and approve exactly the
+          # pull request that must not be approved. The dangerous direction.
+          #
+          # Measured rather than asserted, because the difference matters: at
+          # one line of output it does NOT bite (rc=0), at 200 001 lines with
+          # the hit in line 1 it does (rc=141). A Dependabot pull request
+          # touches a handful of files, so the pipe would in fact work here
+          # today -- it would work because the output is small. A gate whose
+          # correctness depends on how many files a bot happened to touch is
+          # not a gate. Reading the file costs one line and depends on
+          # nothing.
+          gh api --paginate "repos/$GH_REPO/pulls/$nummer/files" --jq '.[].filename' > dateien.txt
+          echo "#$nummer touches $(wc -l < dateien.txt) file(s)."
+
+          if grep -q '^\.github/workflows/' dateien.txt; then
+            echo "::notice::#$nummer changes a workflow file. Approving would run that very code -- leaving it to a person."
+            grep '^\.github/workflows/' dateien.txt | sed 's/^/  /'
+            exit 0
+          fi
+
+          if gh api -X POST "repos/$GH_REPO/actions/runs/$LAUF/approve" >/dev/null 2>fehler.txt; then
+            echo "Run $LAUF approved for #$nummer."
+          else
+            # Not masked, and not retried by another route: if the approval is
+            # refused, the reason belongs on the log and the run belongs to a
+            # person. The weekly report in ftrauernicht/ftrauernicht lists a
+            # parked run as a `Freigabe` finding, so this does not go quiet.
+            echo "::warning::Approval of run $LAUF refused: $(tr -d '\n' < fehler.txt | head -c 300)"
+          fi
